@@ -13,15 +13,68 @@ from oghidra_workflows.config import AppConfig
 from oghidra_workflows.workflow import GatherEvidence, rename_all
 
 
+@pytest.mark.parametrize("workers", [2, 4, 5])
+async def test_bulk_server_creates_independent_compiled_predictors(
+    monkeypatch, workers
+):
+    constructed = []
+    loaded = []
+    evidence_tools = [object()]
+
+    class Program:
+        def __init__(self, tools, max_iters):
+            assert tools is evidence_tools
+            assert max_iters == 6
+            constructed.append(self)
+            self.analyze = SimpleNamespace(
+                load=lambda path: loaded.append((self, path))
+            )
+
+    @asynccontextmanager
+    async def fake_connect(servers, *, serialize_ghidra):
+        assert serialize_ghidra is True
+        yield {"ghidra": object()}, {"ghidra": {}}, evidence_tools
+
+    async def fake_rename_all(session, catalog, program, **kwargs):
+        assert program is constructed[0]
+        assert kwargs["analysis_programs"] == constructed
+        assert len({id(worker) for worker in constructed}) == workers
+        return SimpleNamespace(status="previewed", detail="", counts={})
+
+    monkeypatch.setattr(server, "RenameProgram", Program)
+    monkeypatch.setattr(server, "connect", fake_connect)
+    monkeypatch.setattr(server, "rename_all", fake_rename_all)
+    monkeypatch.setattr(dspy, "LM", lambda **kwargs: DummyLM([]))
+    config = AppConfig.model_validate(
+        {
+            "lm": {"model": "fixture"},
+            "mcp_servers": {"ghidra": {"transport": "stdio", "command": "fixture"}},
+            "bulk_analysis_concurrency": workers,
+            "compiled_predictor": "fixture.json",
+        }
+    )
+    tool = server.build_server(config)._tool_manager._tools["rename_all_functions"]
+    await tool.run({})
+    assert loaded == [(worker, "fixture.json") for worker in constructed]
+
+
 async def test_bulk_mcp_contract_defaults_to_preview_and_exposes_cursor(monkeypatch):
     observed = []
 
     @asynccontextmanager
-    async def fake_connect(servers):
+    async def fake_connect(servers, **kwargs):
         yield {"ghidra": object()}, {"ghidra": {}}, []
 
     async def fake_rename_all(
-        session, catalog, program, apply, limit, cursor, obsidian_session, vault_path
+        session,
+        catalog,
+        program,
+        apply,
+        limit,
+        cursor,
+        obsidian_session,
+        vault_path,
+        analysis_programs,
     ):
         observed.append((apply, limit, cursor))
         return SimpleNamespace(

@@ -135,6 +135,34 @@ and rename each function in the batch. Copy `next_cursor` into the next call's
 switching programs requires starting again without a cursor. To apply after a
 preview, start without that preview's cursor so the first batch is included.
 
+Bulk prepares decompilations and existing-note context, completes all naming
+analyses, then applies and verifies renames in address order. The first rename
+therefore waits for batch analysis. Investigation depth, evidence tools,
+compiled predictors, confidence assessment, and note generation are unchanged.
+
+Set `bulk_analysis_concurrency: 2` in the workflow configuration to overlap
+model analysis requests, then restart the MCP server. This setting accepts
+1–5 and defaults to 1. Each worker has an independent DSPy predictor; Ghidra
+calls, including evidence-tool calls, remain serialized. Endpoint capacity
+determines whether concurrency helps; a server that queues inference may show
+little improvement or increased latency. Single-function rename is unaffected.
+
+For a fair comparison, use equivalent five-function batches with the same model,
+`max_iters`, evidence tools, and Obsidian settings. Compare five single calls
+against bulk with concurrency 1, 2, 4, and 5, including connection setup. Record
+total time, time to the first rename, and proposal quality, including ambiguous
+functions. Applied renames change the inputs, so use restored copies of a test
+program for repeated comparisons. Do not rerun uncertain writes automatically.
+
+With `log_level: DEBUG`, `bulk.discovery`, `bulk.prepare`, `bulk.analysis`,
+`bulk.application`, `bulk.rename_function`, `bulk.verify_rename`, and
+`bulk.write_note` report durations under the request ID. Per-function analysis
+events include the zero-based `target_index`; symbol-search events include page
+offset and page size. Bulk discovery uses 1,000-symbol pages to reduce upstream
+rescans, but still reads all matches before choosing the batch. A small batch
+limit does not bound discovery work. Bulk also makes fresh symbol checks around
+each write, whereas single rename verifies the selected GUI function.
+
 Each item reports its address, old name, proposal, status, and any error detail.
 `counts` summarizes the batch. Function-specific failures do not stop later
 functions. A stale target is skipped before writing; an uncertain write is

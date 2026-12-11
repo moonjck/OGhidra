@@ -43,6 +43,11 @@ lm:
 
 max_iters: 6
 
+# Keep the same investigation and naming analysis, with independent bulk workers.
+# Start at 1; compare 2, 4, and 5 if the model endpoint supports concurrent inference.
+# Ghidra calls and rename writes remain serialized. Restart after changing this.
+bulk_analysis_concurrency: 1
+
 # pyghidra-mcp owns the GUI and serves MCP directly
 # Port 8001 avoids the example LM endpoint on port 8000.
 mcp_servers:

@@ -111,6 +111,12 @@ class AppConfig(ConfigModel):
         json_schema_extra={"required": ["ghidra"]},
     )
     max_iters: int = Field(default=6, gt=0)
+    bulk_analysis_concurrency: int = Field(
+        default=1,
+        ge=1,
+        le=5,
+        description="Independent bulk analysis workers; Ghidra calls and writes remain serialized.",
+    )
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
         default="INFO"
     )

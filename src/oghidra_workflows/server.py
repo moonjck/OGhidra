@@ -206,21 +206,30 @@ def build_server(config: AppConfig) -> FastMCP:
                     with operation("workflow.wait_for_lock"):
                         await lock.acquire()
                     try:
-                        async with connect(config.mcp_servers) as (
+                        async with connect(
+                            config.mcp_servers, serialize_ghidra=True
+                        ) as (
                             sessions,
                             catalogs,
                             tools,
                         ):
-                            program = RenameProgram(tools, max_iters=config.max_iters)
+                            programs = [
+                                RenameProgram(tools, max_iters=config.max_iters)
+                                for _ in range(
+                                    min(config.bulk_analysis_concurrency, limit)
+                                )
+                            ]
                             if artifact := config.compiled_predictor:
-                                with operation("predictor.load", artifact=artifact):
-                                    program.analyze.load(artifact)
+                                with operation("predictor.load", workers=len(programs)):
+                                    for program in programs:
+                                        program.analyze.load(artifact)
                             with dspy.context(lm=lm, callbacks=[DSPyLoggingCallback()]):
                                 obsidian_config = config.mcp_servers.get("obsidian")
                                 result = await rename_all(
                                     sessions["ghidra"],
                                     catalogs["ghidra"],
-                                    program,
+                                    programs[0],
+                                    analysis_programs=programs,
                                     apply=apply,
                                     limit=limit,
                                     cursor=cursor,

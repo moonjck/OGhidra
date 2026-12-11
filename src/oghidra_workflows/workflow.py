@@ -1,9 +1,12 @@
 """The rename product: capture, investigate, propose, apply, verify."""
 
+import asyncio
 import base64
 import binascii
 import json
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 import dspy
@@ -591,29 +594,30 @@ BULK_REQUIRED_TOOLS = REQUIRED_GHIDRA_TOOLS | {"search_symbols_by_name"}
 
 
 async def _search_function_symbols(
-    session: ClientSession, binary_name: str, query: str
+    session: ClientSession, binary_name: str, query: str, page_size: int = 100
 ) -> list[FunctionSymbol]:
     """Read every page before any rename changes the upstream search ordering."""
     symbols: list[FunctionSymbol] = []
     offset = 0
     while True:
-        data = result_data(
-            await session.call_tool(
-                "search_symbols_by_name",
-                {
-                    "binary_name": binary_name,
-                    "query": query,
-                    "functions_only": True,
-                    "offset": offset,
-                    "limit": 100,
-                },
+        with operation("ghidra.symbol_search_page", offset=offset, page_size=page_size):
+            data = result_data(
+                await session.call_tool(
+                    "search_symbols_by_name",
+                    {
+                        "binary_name": binary_name,
+                        "query": query,
+                        "functions_only": True,
+                        "offset": offset,
+                        "limit": page_size,
+                    },
+                )
             )
-        )
         page = TypeAdapter(list[FunctionSymbol]).validate_python(data["symbols"])
         symbols.extend(page)
-        if len(page) < 100:
+        if len(page) < page_size:
             return symbols
-        offset += 100
+        offset += page_size
 
 
 def _bulk_cursor(binary_name: str, address: str) -> str:
@@ -663,6 +667,177 @@ def _finish_bulk(
     return result
 
 
+@dataclass
+class _PreparedBulkRename:
+    """Keep each target's analysis inputs and note state together until application."""
+
+    target: FunctionSymbol
+    item: BulkRenameItem
+    function: Decompilation | None = None
+    existing_content: str | None = None
+    existing_path: str | None = None
+    note_error: str = ""
+
+
+async def _prepare_bulk_target(
+    session: ClientSession,
+    target: FunctionSymbol,
+    binary_name: str,
+    obsidian_session: ClientSession | None,
+    vault_path: str | None,
+) -> _PreparedBulkRename:
+    """Capture validated code and prior-note context without applying a rename."""
+    prepared = _PreparedBulkRename(
+        target,
+        BulkRenameItem(status="failed", address=target.address, old_name=target.name),
+    )
+    try:
+        with operation("bulk.prepare_target"):
+            data = result_data(
+                await session.call_tool(
+                    "decompile_function",
+                    {"binary_name": binary_name, "name_or_address": target.address},
+                )
+            )
+            if isinstance(data, dict) and "result" in data:
+                data = data["result"]
+            functions = TypeAdapter(list[Decompilation]).validate_python(data)
+            if (
+                len(functions) != 1
+                or functions[0].error
+                or not functions[0].code.strip()
+                or not functions[0].signature
+            ):
+                raise ValueError(
+                    "Decompilation failed or returned an unexpected function count"
+                )
+            if obsidian_session and vault_path:
+                with operation("bulk.read_note"):
+                    (
+                        prepared.existing_content,
+                        prepared.existing_path,
+                        prepared.note_error,
+                    ) = await _read_analysis_note(
+                        obsidian_session,
+                        vault_path,
+                        binary_name,
+                        target.name,
+                        target.address,
+                    )
+            prepared.function = functions[0]
+    except Exception as exc:  # noqa: BLE001 - one target must not stop the batch.
+        prepared.item.detail = redact(str(exc))
+    return prepared
+
+
+async def _apply_bulk_target(
+    session: ClientSession,
+    binary_name: str,
+    prepared: _PreparedBulkRename,
+    obsidian_session: ClientSession | None,
+    vault_path: str | None,
+) -> None:
+    """Apply and verify one analyzed target, then preserve existing note behavior."""
+    target, item = prepared.target, prepared.item
+    arguments = {"binary_name": binary_name, "name_or_address": target.address}
+    existing_content, existing_path = prepared.existing_content, prepared.existing_path
+    note_error = prepared.note_error
+    with operation("bulk.apply_target"):
+        try:
+            current = [
+                symbol
+                for symbol in await _search_function_symbols(
+                    session, binary_name, f"^{re.escape(target.name)}$"
+                )
+                if symbol.address == target.address
+            ]
+            if len(current) != 1 or current[0] != target:
+                item.status = "stale"
+                item.observed_name = current[0].name if len(current) == 1 else None
+                item.detail = "Function changed during analysis; no write was made"
+            elif item.proposal.suggested_name == target.name:
+                item.status = "unchanged"
+                item.observed_name = target.name
+            else:
+                item.status = "verification_failed"
+                try:
+                    with operation("bulk.rename_function"):
+                        receipt = RenameReceipt.model_validate(
+                            result_data(
+                                await session.call_tool(
+                                    "rename_function",
+                                    {
+                                        **arguments,
+                                        "new_name": item.proposal.suggested_name,
+                                    },
+                                )
+                            )
+                        )
+                    with operation("bulk.verify_rename"):
+                        observed = [
+                            symbol
+                            for symbol in await _search_function_symbols(
+                                session,
+                                binary_name,
+                                f"^{re.escape(item.proposal.suggested_name)}$",
+                            )
+                            if symbol.address == target.address
+                        ]
+                        item.observed_name = (
+                            observed[0].name if len(observed) == 1 else None
+                        )
+                        if (
+                            receipt.binary_name == binary_name
+                            and receipt.address == target.address
+                            and receipt.old_name == target.name
+                            and receipt.new_name == item.proposal.suggested_name
+                            and len(observed) == 1
+                            and observed[0].name == item.proposal.suggested_name
+                        ):
+                            item.status = "renamed"
+                        else:
+                            item.detail = "Rename receipt or symbol read-back did not match; inspect Ghidra"
+                except Exception as exc:  # noqa: BLE001 - a write might already have happened.
+                    item.detail = (
+                        "Write outcome uncertain; inspect Ghidra before retrying: "
+                        f"{redact(str(exc))}"
+                    )
+        except Exception as exc:  # noqa: BLE001 - read/validation failure affects this target.
+            item.detail = redact(str(exc))
+    if item.status == "renamed" and vault_path:
+        if not obsidian_session:
+            item.note_status = "unavailable"
+            item.note_detail = "Obsidian unavailable; note was not written"
+        elif note_error:
+            item.note_status = "failed"
+            item.note_detail = note_error
+        else:
+            try:
+                with operation("bulk.write_note"):
+                    await _write_analysis_note(
+                        session,
+                        obsidian_session,
+                        vault_path,
+                        binary_name,
+                        target.address,
+                        target.name,
+                        item.observed_name or item.proposal.suggested_name,
+                        target.address,
+                        prepared.function,
+                        item.proposal,
+                        existing_content,
+                        existing_path,
+                    )
+                item.note_status = "written"
+            except Exception as exc:  # noqa: BLE001 - verified rename remains valid.
+                item.note_status = "failed"
+                item.note_detail = f"Obsidian note failed: {redact(str(exc))}"
+                logger.warning(
+                    "workflow.obsidian_write_failed",
+                    extra={"error": redact(str(exc))},
+                )
+
+
 async def rename_all(
     session: ClientSession,
     catalog: dict[str, Tool],
@@ -672,18 +847,28 @@ async def rename_all(
     cursor: str | None = None,
     obsidian_session: ClientSession | None = None,
     vault_path: str | None = None,
+    *,
+    analysis_programs: Sequence[RenameProgram] | None = None,
 ) -> BulkRenameResult:
-    """Process one address-ordered batch of generic functions in the active program."""
+    """Analyze a bounded batch, then apply and verify in address order."""
     if missing := BULK_REQUIRED_TOOLS - catalog.keys():
         raise ValueError(f"pyghidra-mcp missing required tools: {sorted(missing)}")
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 25:
         raise ValueError("limit must be between 1 and 25")
+    workers = list(analysis_programs) if analysis_programs is not None else [program]
+    if not 1 <= len(workers) <= 5 or len({id(worker) for worker in workers}) != len(
+        workers
+    ):
+        raise ValueError("Bulk analysis requires 1–5 independent programs")
     context = ProgramContext.model_validate(
         result_data(await session.call_tool("get_gui_context", {}))
     )
     binary_name = context.active_program
     after = _cursor_address(cursor, binary_name)
-    found = await _search_function_symbols(session, binary_name, GENERIC_FUNCTION_QUERY)
+    with operation("bulk.discovery"):
+        found = await _search_function_symbols(
+            session, binary_name, GENERIC_FUNCTION_QUERY, page_size=1000
+        )
     by_address: dict[str, FunctionSymbol] = {}
     for symbol in found:
         if (
@@ -709,180 +894,99 @@ async def rename_all(
         items=[],
         counts={},
     )
+    prepared: list[_PreparedBulkRename] = []
     last_address = after
-    for target in batch:
-        try:
-            live = ProgramContext.model_validate(
-                result_data(await session.call_tool("get_gui_context", {}))
-            )
-        except Exception as exc:  # noqa: BLE001 - a lost session stops the batch.
-            result.status, result.detail = (
-                "aborted",
-                f"Could not verify active program: {redact(str(exc))}",
-            )
-            return _finish_bulk(result, last_address, True)
-        if live.active_program != binary_name:
-            result.status, result.detail = (
-                "aborted",
-                "Active Ghidra program changed during bulk rename",
-            )
-            return _finish_bulk(result, last_address, True)
-        arguments = {"binary_name": binary_name, "name_or_address": target.address}
-        item = BulkRenameItem(
-            status="failed", address=target.address, old_name=target.name
-        )
-        existing_content = None
-        existing_path = None
-        note_error = ""
-        try:
-            data = result_data(await session.call_tool("decompile_function", arguments))
-            if isinstance(data, dict) and "result" in data:
-                data = data["result"]
-            functions = TypeAdapter(list[Decompilation]).validate_python(data)
-            if (
-                len(functions) != 1
-                or functions[0].error
-                or not functions[0].code.strip()
-                or not functions[0].signature
-            ):
-                raise ValueError(
-                    "Decompilation failed or returned an unexpected function count"
-                )
-            existing_analysis = ""
-            if obsidian_session and vault_path:
-                existing_content, existing_path, note_error = await _read_analysis_note(
-                    obsidian_session,
-                    vault_path,
-                    binary_name,
-                    target.name,
-                    target.address,
-                )
-                if existing_content:
-                    existing_analysis = (
-                        f"Prior analysis from vault:\n{existing_content[:2000]}"
-                    )
-            prediction = await program.acall(
-                function_name=target.name,
-                address=target.address,
-                binary_name=binary_name,
-                decompiled_code=functions[0].code,
-                existing_analysis=existing_analysis,
-            )
-            item.proposal = Proposal.model_validate(prediction.proposal)
-        except Exception as exc:  # noqa: BLE001 - one target must not stop the batch.
-            item.detail = redact(str(exc))
-            result.items.append(item)
-            last_address = target.address
-            continue
-        if not apply:
-            item.status = "proposed"
-        else:
+    with operation("bulk.prepare"):
+        for target in batch:
             try:
                 live = ProgramContext.model_validate(
                     result_data(await session.call_tool("get_gui_context", {}))
                 )
-            except Exception as exc:  # noqa: BLE001 - cannot safely continue writes.
+                if live.active_program != binary_name:
+                    result.status, result.detail = (
+                        "aborted",
+                        "Active Ghidra program changed during bulk rename",
+                    )
+            except Exception as exc:  # noqa: BLE001 - a lost session stops the batch.
                 result.status, result.detail = (
                     "aborted",
                     f"Could not verify active program: {redact(str(exc))}",
                 )
+            if result.status == "aborted":
+                # Only completed failures before the first pending analysis may advance the cursor.
+                for ready in prepared:
+                    if ready.function is not None:
+                        break
+                    result.items.append(ready.item)
+                    last_address = ready.target.address
                 return _finish_bulk(result, last_address, True)
-            if live.active_program != binary_name:
-                result.status, result.detail = (
-                    "aborted",
-                    "Active Ghidra program changed during bulk rename",
+            prepared.append(
+                await _prepare_bulk_target(
+                    session, target, binary_name, obsidian_session, vault_path
                 )
-                return _finish_bulk(result, last_address, True)
+            )
+
+    pending = iter(
+        (index, ready)
+        for index, ready in enumerate(prepared)
+        if ready.function is not None
+    )
+
+    async def analyze(worker):
+        # next() has no await: each worker claims one target and owns its predictor state.
+        for index, ready in pending:
             try:
-                current = [
-                    symbol
-                    for symbol in await _search_function_symbols(
-                        session, binary_name, f"^{re.escape(target.name)}$"
+                with operation("bulk.analyze_target", target_index=index):
+                    prediction = await worker.acall(
+                        function_name=ready.target.name,
+                        address=ready.target.address,
+                        binary_name=binary_name,
+                        decompiled_code=ready.function.code,
+                        existing_analysis=(
+                            f"Prior analysis from vault:\n{ready.existing_content[:2000]}"
+                            if ready.existing_content
+                            else ""
+                        ),
                     )
-                    if symbol.address == target.address
-                ]
-                if len(current) != 1 or current[0] != target:
-                    item.status = "stale"
-                    item.observed_name = current[0].name if len(current) == 1 else None
-                    item.detail = "Function changed during analysis; no write was made"
-                elif item.proposal.suggested_name == target.name:
-                    item.status = "unchanged"
-                    item.observed_name = target.name
-                else:
-                    item.status = "verification_failed"
-                    try:
-                        receipt = RenameReceipt.model_validate(
-                            result_data(
-                                await session.call_tool(
-                                    "rename_function",
-                                    {
-                                        **arguments,
-                                        "new_name": item.proposal.suggested_name,
-                                    },
-                                )
-                            )
-                        )
-                        observed = [
-                            symbol
-                            for symbol in await _search_function_symbols(
-                                session,
-                                binary_name,
-                                f"^{re.escape(item.proposal.suggested_name)}$",
-                            )
-                            if symbol.address == target.address
-                        ]
-                        item.observed_name = (
-                            observed[0].name if len(observed) == 1 else None
-                        )
-                        if (
-                            receipt.binary_name == binary_name
-                            and receipt.address == target.address
-                            and receipt.old_name == target.name
-                            and receipt.new_name == item.proposal.suggested_name
-                            and len(observed) == 1
-                            and observed[0].name == item.proposal.suggested_name
-                        ):
-                            item.status = "renamed"
-                        else:
-                            item.detail = "Rename receipt or symbol read-back did not match; inspect Ghidra"
-                    except Exception as exc:  # noqa: BLE001 - a write might already have happened.
-                        item.detail = (
-                            "Write outcome uncertain; inspect Ghidra before retrying: "
-                            f"{redact(str(exc))}"
-                        )
-            except Exception as exc:  # noqa: BLE001 - read/validation failure affects this target.
-                item.detail = redact(str(exc))
-        if item.status == "renamed" and vault_path:
-            if not obsidian_session:
-                item.note_status = "unavailable"
-                item.note_detail = "Obsidian unavailable; note was not written"
-            elif note_error:
-                item.note_status = "failed"
-                item.note_detail = note_error
-            else:
+                    ready.item.proposal = Proposal.model_validate(prediction.proposal)
+            except Exception as exc:  # noqa: BLE001 - one analysis must not stop the batch.
+                ready.item.detail = redact(str(exc))
+
+    with operation("bulk.analysis", workers=len(workers)):
+        # TaskGroup drains cancelled workers before the caller closes MCP sessions.
+        async with asyncio.TaskGroup() as group:
+            for worker in workers:
+                group.create_task(analyze(worker))
+
+    with operation("bulk.application"):
+        for index, ready in enumerate(prepared):
+            item = ready.item
+            if apply:
                 try:
-                    await _write_analysis_note(
-                        session,
-                        obsidian_session,
-                        vault_path,
-                        binary_name,
-                        target.address,
-                        target.name,
-                        item.observed_name or item.proposal.suggested_name,
-                        target.address,
-                        functions[0],
-                        item.proposal,
-                        existing_content,
-                        existing_path,
+                    with operation("bulk.prewrite_check", target_index=index):
+                        live = ProgramContext.model_validate(
+                            result_data(await session.call_tool("get_gui_context", {}))
+                        )
+                    if live.active_program != binary_name:
+                        result.status, result.detail = (
+                            "aborted",
+                            "Active Ghidra program changed during bulk rename",
+                        )
+                        return _finish_bulk(result, last_address, True)
+                except Exception as exc:  # noqa: BLE001 - cannot safely continue writes.
+                    result.status, result.detail = (
+                        "aborted",
+                        f"Could not verify active program: {redact(str(exc))}",
                     )
-                    item.note_status = "written"
-                except Exception as exc:  # noqa: BLE001 - verified rename remains valid.
-                    item.note_status = "failed"
-                    item.note_detail = f"Obsidian note failed: {redact(str(exc))}"
-                    logger.warning(
-                        "workflow.obsidian_write_failed",
-                        extra={"error": redact(str(exc))},
-                    )
-        result.items.append(item)
-        last_address = target.address
+                    return _finish_bulk(result, last_address, True)
+            if item.proposal is not None:
+                if not apply:
+                    item.status = "proposed"
+                else:
+                    with operation("bulk.process_target", target_index=index):
+                        await _apply_bulk_target(
+                            session, binary_name, ready, obsidian_session, vault_path
+                        )
+            result.items.append(item)
+            last_address = ready.target.address
     return _finish_bulk(result, last_address, len(targets) > len(batch))

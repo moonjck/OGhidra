@@ -196,6 +196,14 @@
   },
   "additionalProperties": false,
   "properties": {
+    "bulk_analysis_concurrency": {
+      "default": 1,
+      "description": "Independent bulk analysis workers; Ghidra calls and writes remain serialized.",
+      "maximum": 5,
+      "minimum": 1,
+      "title": "Bulk Analysis Concurrency",
+      "type": "integer"
+    },
     "compiled_predictor": {
       "anyOf": [
         {
